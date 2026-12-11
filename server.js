@@ -32,6 +32,28 @@ if (PATHS.fallback) console.log('Kiraya Register data directory (read-only app d
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const ADMIN_CODE = process.env.ADMIN_CODE;
 if (!ADMIN_CODE) { console.error('FATAL: ADMIN_CODE env var is required — set a private code, there is no default.'); process.exit(1); }
+// CNIC encryption at rest (Phase-2 must-fix): tenant CNICs are encrypted
+// with AES-256-GCM under a key that lives ONLY in the environment — never
+// in the DB, code, logs or audit detail. Fail closed: without a valid
+// CNIC_ENCRYPTION_KEY the server refuses to start rather than storing or
+// serving CNICs unprotected. Key format: 64 hex chars (32 bytes), or
+// base64 decoding to 32 bytes. Generate: openssl rand -hex 32.
+// Losing/rotating the key makes stored CNICs unreadable by design —
+// back the key up separately from the DB.
+function loadCnicKey() {
+  const raw = String(process.env.CNIC_ENCRYPTION_KEY || '').trim();
+  if (/^[0-9a-fA-F]{64}$/.test(raw)) return Buffer.from(raw, 'hex');
+  try {
+    const b = Buffer.from(raw, 'base64');
+    if (raw && b.length === 32) return b;
+  } catch { /* fall through */ }
+  return null;
+}
+const CNIC_KEY = loadCnicKey();
+if (!CNIC_KEY) {
+  console.error('FATAL: CNIC_ENCRYPTION_KEY env var is required (64 hex chars / 32 bytes, e.g. openssl rand -hex 32) — CNICs are encrypted at rest and there is no plaintext fallback.');
+  process.exit(1);
+}
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_SECONDS = Number(process.env.SESSION_TTL_SECONDS || 86400); // 24h
 const LOGIN_LOCK_SECONDS = Number(process.env.LOGIN_LOCK_SECONDS || 900); // 15 min
@@ -211,6 +233,11 @@ CREATE TABLE IF NOT EXISTS audit (
   if (!cols.includes('dedup')) db.exec("ALTER TABLE notifications ADD COLUMN dedup TEXT DEFAULT ''");
 }
 
+{
+  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!cols.includes('cnic_last4')) db.exec("ALTER TABLE users ADD COLUMN cnic_last4 TEXT NOT NULL DEFAULT ''");
+}
+
 // ---- crypto helpers (Bijli pattern) ----
 function hashPassword(password) {
   const salt = crypto.randomBytes(16);
@@ -302,6 +329,51 @@ function cnicLast4(cnic) {
   const digits = String(cnic || '').replace(/[^0-9]/g, '');
   return digits ? digits.slice(-4) : '';
 }
+// Stored form: enc:v1:<iv b64>:<authTag b64>:<ciphertext b64>.
+// The plaintext CNIC is never written to the DB, logs or audit detail.
+function encryptCnic(digits) {
+  if (!digits) return '';
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', CNIC_KEY, iv);
+  const ct = Buffer.concat([cipher.update(String(digits), 'utf8'), cipher.final()]);
+  return 'enc:v1:' + iv.toString('base64') + ':' + cipher.getAuthTag().toString('base64') + ':' + ct.toString('base64');
+}
+function decryptCnic(stored) {
+  if (!stored) return '';
+  const parts = String(stored).split(':');
+  if (parts.length !== 5 || parts[0] !== 'enc' || parts[1] !== 'v1') {
+    // A non-encrypted value here means the startup migration did not run
+    // or the DB was hand-edited: fail closed, never serve it as-is.
+    throw new Error('stored CNIC is not in encrypted form');
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', CNIC_KEY, Buffer.from(parts[2], 'base64'));
+  decipher.setAuthTag(Buffer.from(parts[3], 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(parts[4], 'base64')), decipher.final()]).toString('utf8');
+}
+// One-time migration: encrypt any legacy plaintext CNIC in place, record
+// last-4 for display, and scrub any exact copy in audit detail. Runs
+// every start; after the first pass nothing matches. Values are never
+// logged. If decryption later fails (wrong key), requests fail closed
+// with a generic 500 instead of leaking or inventing a number.
+try {
+  const legacy = db.prepare("SELECT id, cnic FROM users WHERE cnic <> '' AND cnic NOT LIKE 'enc:v1:%'").all();
+  for (const r of legacy) {
+    const digits = String(r.cnic).replace(/[^0-9]/g, '');
+    if (!digits) continue;
+    db.prepare('UPDATE users SET cnic = ?, cnic_last4 = ? WHERE id = ?')
+      .run(encryptCnic(digits), digits.slice(-4), r.id);
+    db.prepare('UPDATE audit SET detail = REPLACE(detail, ?, ?)').run(r.cnic, '*********' + digits.slice(-4));
+    if (digits !== r.cnic) db.prepare('UPDATE audit SET detail = REPLACE(detail, ?, ?)').run(digits, '*********' + digits.slice(-4));
+  }
+  // Backfill last-4 for encrypted rows that predate the column.
+  const needLast4 = db.prepare("SELECT id, cnic FROM users WHERE cnic LIKE 'enc:v1:%' AND cnic_last4 = ''").all();
+  for (const r of needLast4) {
+    db.prepare('UPDATE users SET cnic_last4 = ? WHERE id = ?').run(decryptCnic(r.cnic).slice(-4), r.id);
+  }
+} catch (e) {
+  console.error('FATAL: CNIC encryption migration failed (' + e.message + ') — refusing to start with unprotected or unreadable CNICs.');
+  process.exit(1);
+}
 
 // ---- validation ----
 function validGmail(g) {
@@ -342,6 +414,24 @@ function ipFail(ip) {
   ipFails.set(ip, rec);
 }
 function ipReset(ip) { ipFails.delete(ip); }
+const masterFails = new Map(); // ip -> { count, firstAt, blockedUntil }
+function masterBlocked(ip) {
+  const rec = masterFails.get(ip);
+  if (!rec) return false;
+  const now = Date.now();
+  if (rec.blockedUntil && now < rec.blockedUntil) return true;
+  if (now - rec.firstAt > 10 * 60 * 1000) masterFails.delete(ip);
+  return false;
+}
+function masterFail(ip) {
+  const now = Date.now();
+  const rec = masterFails.get(ip) || { count: 0, firstAt: now, blockedUntil: 0 };
+  if (now - rec.firstAt > 10 * 60 * 1000) { rec.count = 0; rec.firstAt = now; rec.blockedUntil = 0; }
+  rec.count++;
+  if (rec.count >= 10) rec.blockedUntil = now + 10 * 60 * 1000;
+  masterFails.set(ip, rec);
+}
+function masterReset(ip) { masterFails.delete(ip); }
 // Register: max 3 attempts/hour per IP (every attempt counts, so the
 // limit cannot be dodged by sending invalid bodies).
 const registerCounts = new Map(); // ip -> { count, firstAt }
@@ -665,11 +755,11 @@ function tenancyPayments(tenancyId) {
   return db.prepare(PAYMENT_SELECT + ' WHERE p.tenancy_id = ? ORDER BY p.created_at DESC, p.id DESC').all(tenancyId).map(paymentView);
 }
 function ownerTenancyView(t) {
-  const tenant = db.prepare('SELECT display_name, phone, cnic FROM users WHERE id = ?').get(t.tenant_id) || {};
+  const tenant = db.prepare('SELECT display_name, phone, cnic_last4 FROM users WHERE id = ?').get(t.tenant_id) || {};
   const house = db.prepare('SELECT id, title, kind, address, city, area FROM houses WHERE id = ?').get(t.house_id) || {};
   return {
     id: t.id, house_id: t.house_id, house, owner_id: t.owner_id, tenant_id: t.tenant_id,
-    tenant: { display_name: tenant.display_name || '', phone: tenant.phone || '', cnic_last4: cnicLast4(tenant.cnic || '') },
+    tenant: { display_name: tenant.display_name || '', phone: tenant.phone || '', cnic_last4: tenant.cnic_last4 || '' },
     status: t.status, rent_pkr: t.rent_pkr, advance_pkr: t.advance_pkr, due_day: t.due_day,
     start_date: t.start_date, end_date: t.end_date, agreement_note: t.agreement_note,
     agreement_registered: t.agreement_registered, police_registered: t.police_registered,
@@ -683,7 +773,9 @@ function ownerTenancyView(t) {
 function ownerTenancyDetail(t) {
   const v = ownerTenancyView(t);
   const tenant = db.prepare('SELECT cnic FROM users WHERE id = ?').get(t.tenant_id) || {};
-  v.tenant.cnic = tenant.cnic || ''; // full CNIC only on the single-tenancy detail, for the linked owner
+  // Full CNIC only on the single-tenancy detail, for the linked owner —
+  // decrypted in memory for this response, never stored/logged plaintext.
+  v.tenant.cnic = decryptCnic(tenant.cnic || '');
   v.schedules = tenancySchedules(t.id);
   return v;
 }
@@ -1018,8 +1110,9 @@ const server = http.createServer(async (req, res) => {
       }
       const dup = db.prepare('SELECT id FROM users WHERE gmail = ?').get(gmail);
       if (dup) return sendJson(res, 409, { error: 'an account already exists for this Gmail' });
-      const row = db.prepare(`INSERT INTO users(gmail, password_hash, display_name, phone, cnic, role)
-        VALUES(?,?,?,?,?,?)`).run(gmail, hashPassword(password), displayName, phone, role === 'tenant' ? cnic : (cnic || ''), role);
+      const storedCnic = role === 'tenant' ? cnic : (cnic || '');
+      const row = db.prepare(`INSERT INTO users(gmail, password_hash, display_name, phone, cnic, cnic_last4, role)
+        VALUES(?,?,?,?,?,?,?)`).run(gmail, hashPassword(password), displayName, phone, encryptCnic(storedCnic), storedCnic ? storedCnic.slice(-4) : '', role);
       const user = db.prepare('SELECT id, gmail, display_name, phone, role, status, created_at FROM users WHERE id = ?').get(Number(row.lastInsertRowid));
       audit('auth.register', user, 'user', user.id, role + ' registered');
       const cookie = setSessionCookie(res, user);
@@ -1238,14 +1331,14 @@ const server = http.createServer(async (req, res) => {
       const u = sessionUser(req);
       if (!requireRole(u, 'owner', res)) return;
       const rows = db.prepare(`SELECT t.*, h.title AS house_title, h.rent_pkr AS house_rent,
-          tu.display_name AS tenant_name, tu.phone AS tenant_phone, tu.cnic AS tenant_cnic
+          tu.display_name AS tenant_name, tu.phone AS tenant_phone, tu.cnic_last4 AS tenant_cnic_last4
         FROM tenancies t JOIN houses h ON h.id = t.house_id
         JOIN users tu ON tu.id = t.tenant_id
         WHERE t.owner_id = ? AND t.status = 'requested'
         ORDER BY t.created_at DESC, t.id DESC`).all(u.id);
       return sendJson(res, 200, { requests: rows.map((r) => ({
         tenancy_id: r.id, house_id: r.house_id, house_title: r.house_title, house_rent_pkr: r.house_rent,
-        tenant: { id: r.tenant_id, display_name: r.tenant_name, phone: r.tenant_phone, cnic_last4: cnicLast4(r.tenant_cnic) },
+        tenant: { id: r.tenant_id, display_name: r.tenant_name, phone: r.tenant_phone, cnic_last4: r.tenant_cnic_last4 || '' },
         rent_pkr: r.rent_pkr, created_at: r.created_at,
       })) });
     }
@@ -1895,15 +1988,27 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- master (X-Master-Code header only; never in a query string) ----
-    const masterHeaderOk = req.headers['x-master-code'] === ADMIN_CODE;
+    // Timing-safe compare + guessing throttle: 10 failed master attempts
+    // per IP in 10 minutes locks master endpoints for that IP (429).
+    const masterHeaderOk = (() => {
+      const given = String(req.headers['x-master-code'] || '');
+      const a = Buffer.from(given); const b = Buffer.from(ADMIN_CODE);
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    })();
     if (p.startsWith('/api/master/')) {
-      if (!masterHeaderOk) return sendJson(res, 403, { error: 'bad master code' });
+      const mip = clientIp(req);
+      if (!masterHeaderOk) {
+        if (masterBlocked(mip)) return sendJson(res, 429, { error: 'too many failed master-code attempts — try again later' });
+        masterFail(mip);
+        return sendJson(res, 403, { error: 'bad master code' });
+      }
+      masterReset(mip);
       if (p === '/api/master/users' && req.method === 'GET') {
         const role = String(url.searchParams.get('role') || '');
         const status = String(url.searchParams.get('status') || '');
         if (role && role !== 'owner' && role !== 'tenant') return sendJson(res, 400, { error: 'role must be owner or tenant' });
         if (status && status !== 'active' && status !== 'suspended') return sendJson(res, 400, { error: 'status must be active or suspended' });
-        let sql = 'SELECT id, gmail, display_name, phone, cnic, role, status, created_at FROM users';
+        let sql = 'SELECT id, gmail, display_name, phone, cnic_last4, role, status, created_at FROM users';
         const where = [];
         const args = [];
         if (role) { where.push('role = ?'); args.push(role); }
@@ -1913,7 +2018,7 @@ const server = http.createServer(async (req, res) => {
         // Metadata only: full CNICs never leave the server — last-4 only.
         const users = db.prepare(sql).all(...args).map((r) => ({
           id: r.id, gmail: r.gmail, display_name: r.display_name, phone: r.phone,
-          cnic_last4: cnicLast4(r.cnic), role: r.role, status: r.status, created_at: r.created_at,
+          cnic_last4: r.cnic_last4 || '', role: r.role, status: r.status, created_at: r.created_at,
         }));
         return sendJson(res, 200, { users });
       }

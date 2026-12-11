@@ -13,6 +13,7 @@ const { writableBase, resolvePaths } = require('./lib/paths');
 const PORT = 3098;
 const BASE = 'http://127.0.0.1:' + PORT;
 const MASTER = 'test-admin-code';
+const TEST_CNIC_KEY = '11'.repeat(32); // test-only encryption key, never a real one
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kiraya-test-'));
 const DB_FILE = path.join(tmp, 'test.sqlite');
 const UPLOADS_DIR = path.join(tmp, 'uploads');
@@ -92,7 +93,7 @@ async function main() {
   }
 
   const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), DB_FILE, UPLOADS_DIR, ADMIN_CODE: MASTER, LOGIN_LOCK_SECONDS: '2' },
+    env: { ...process.env, PORT: String(PORT), DB_FILE, UPLOADS_DIR, ADMIN_CODE: MASTER, CNIC_ENCRYPTION_KEY: TEST_CNIC_KEY, LOGIN_LOCK_SECONDS: '2' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
@@ -669,7 +670,7 @@ async function main() {
     r = await req('POST', '/api/tenant/link', { ip: nextIp(), cookie: tenantE.cookie, body: { code: r.json.code } });
     check('Phase 3: tenant E links to second house (requested)', r.status === 201 && r.json.tenancy.status === 'requested', r.status + ' ' + r.text);
     const tenancyReq = r.json.tenancy.id;
-    r = await req('POST', '/api/owner/link-requests/decide', { cookie: ownerC.cookie, body: { tenancy_id: tenancyC, decision: 'approve', rent_pkr: 40000, due_day: rentDueDay, start_date: '2026-11-01' } });
+    r = await req('POST', '/api/owner/link-requests/decide', { cookie: ownerC.cookie, body: { tenancy_id: tenancyC, decision: 'approve', rent_pkr: 40000, due_day: rentDueDay, start_date: curMonth + '-01' } });
     check('Phase 3: approve tenancy C → active', r.status === 200 && r.json.tenancy.status === 'active', r.status + ' ' + r.text);
     check('Phase 3: approve creates rent schedule with due day',
       Array.isArray(r.json.tenancy.schedules) && r.json.tenancy.schedules.length === 1
@@ -1553,6 +1554,72 @@ async function main() {
       check('server exits without ADMIN_CODE (exit code 1)', noCodeExit === 1, 'exit=' + noCodeExit + ' out=' + noCodeOut.slice(0, 200));
       check('server without ADMIN_CODE prints the fail-closed error', noCodeOut.includes('ADMIN_CODE'), noCodeOut.slice(0, 200));
     }
+    // --- CNIC_ENCRYPTION_KEY fail-closed: no key, no start (no plaintext fallback) ---
+    {
+      const noKeyEnv = { ...process.env, PORT: '3099', DB_FILE: path.join(tmp, 'nokey.sqlite'), UPLOADS_DIR: path.join(tmp, 'nokey-uploads'), ADMIN_CODE: MASTER };
+      delete noKeyEnv.CNIC_ENCRYPTION_KEY;
+      const noKey = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env: noKeyEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+      let noKeyOut = '';
+      noKey.stdout.on('data', (d) => { noKeyOut += d; });
+      noKey.stderr.on('data', (d) => { noKeyOut += d; });
+      const noKeyExit = await new Promise((resolve) => {
+        const timer = setTimeout(() => { try { noKey.kill('SIGKILL'); } catch { /* ignore */ } resolve(null); }, 8000);
+        noKey.on('exit', (code) => { clearTimeout(timer); resolve(code); });
+      });
+      check('server exits without CNIC_ENCRYPTION_KEY (exit code 1)', noKeyExit === 1, 'exit=' + noKeyExit + ' out=' + noKeyOut.slice(0, 200));
+      check('server without CNIC key prints the fail-closed error', noKeyOut.includes('CNIC_ENCRYPTION_KEY'), noKeyOut.slice(0, 200));
+    }
+    // --- CNIC stored encrypted, last4 only in lists, master throttle ---
+    {
+      const tdb = new DatabaseSync(DB_FILE, { readOnly: true });
+      const rows = tdb.prepare("SELECT cnic, cnic_last4 FROM users WHERE cnic <> ''").all();
+      tdb.close();
+      check('every stored CNIC is AES-GCM encrypted (enc:v1:), none plaintext',
+        rows.length > 0 && rows.every((x) => x.cnic.startsWith('enc:v1:') && !x.cnic.includes('3520212345671')), rows.length + ' rows');
+      check('cnic_last4 recorded for display without decryption',
+        rows.every((x) => x.cnic_last4 === '5671'), JSON.stringify(rows.slice(0, 2).map((x) => x.cnic_last4)));
+      check('server log never contains a CNIC', !serverLog.includes('3520212345671'), 'log scanned');
+      // Master-code guessing throttle: 10 bad attempts from one IP -> 429.
+      let lastStatus = 0;
+      for (let i = 0; i < 11; i++) {
+        const rr = await req('GET', '/api/master/users', { ip: '10.9.9.9', master: 'wrong-code-' + i });
+        lastStatus = rr.status;
+      }
+      check('master-code guessing is throttled (429 after repeated failures)', lastStatus === 429, String(lastStatus));
+      const stillOk = await req('GET', '/api/master/stats', { master: MASTER });
+      check('correct master code from another IP still works after throttle', stillOk.status === 200, stillOk.status);
+    }
+    // --- Legacy plaintext CNIC migration on startup ---
+    {
+      const legacyDb = path.join(tmp, 'legacy.sqlite');
+      const bootLegacy = async () => {
+        const c = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
+          env: { ...process.env, PORT: '3097', DB_FILE: legacyDb, UPLOADS_DIR: path.join(tmp, 'legacy-uploads'), ADMIN_CODE: MASTER, CNIC_ENCRYPTION_KEY: TEST_CNIC_KEY },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        for (let i = 0; i < 50; i++) {
+          try { const rr = await fetch('http://127.0.0.1:3097/health'); if (rr.status === 200) break; } catch { /* wait */ }
+          await new Promise((res2) => setTimeout(res2, 200));
+        }
+        return c;
+      };
+      let lc = await bootLegacy();
+      lc.kill('SIGTERM'); await new Promise((res2) => setTimeout(res2, 400));
+      const ldb = new DatabaseSync(legacyDb);
+      ldb.prepare(`INSERT INTO users(gmail, password_hash, display_name, phone, cnic, role)
+        VALUES('legacy-tenant@gmail.com','x','Legacy Tenant','0300-1234567','1234512345671','tenant')`).run();
+      ldb.prepare(`INSERT INTO audit(actor_role, action, detail) VALUES('master','test','legacy CNIC 1234512345671 on file')`).run();
+      ldb.close();
+      lc = await bootLegacy();
+      try {
+        const vdb = new DatabaseSync(legacyDb, { readOnly: true });
+        const row = vdb.prepare("SELECT cnic, cnic_last4 FROM users WHERE gmail='legacy-tenant@gmail.com'").get();
+        const auditRow = vdb.prepare("SELECT detail FROM audit WHERE action='test'").get();
+        vdb.close();
+        check('legacy plaintext CNIC encrypted by startup migration', !!row && row.cnic.startsWith('enc:v1:') && !row.cnic.includes('1234512345671') && row.cnic_last4 === '5671', row && row.cnic_last4);
+        check('legacy audit detail CNIC copy scrubbed by migration', !!auditRow && !auditRow.detail.includes('1234512345671'), auditRow && auditRow.detail);
+      } finally { lc.kill('SIGTERM'); }
+    }
 
     // --- End-to-end flow, one scenario, fresh users ---
     const e2eOwner = await makeUser('owner', { name: 'E2E Malik' });
@@ -1566,7 +1633,7 @@ async function main() {
     r = await req('POST', '/api/tenant/link', { ip: nextIp(), cookie: e2eTenant.cookie, body: { code: e2eCode } });
     check('E2E: tenant links (requested)', r.status === 201 && r.json.tenancy.status === 'requested', r.status + ' ' + r.text);
     const e2eTenancy = r.json.tenancy.id;
-    r = await req('POST', '/api/owner/link-requests/decide', { cookie: e2eOwner.cookie, body: { tenancy_id: e2eTenancy, decision: 'approve', rent_pkr: 35000, due_day: 5, start_date: '2026-11-01' } });
+    r = await req('POST', '/api/owner/link-requests/decide', { cookie: e2eOwner.cookie, body: { tenancy_id: e2eTenancy, decision: 'approve', rent_pkr: 35000, due_day: 5, start_date: curMonth + '-01' } });
     check('E2E: owner approves → active + rent schedule',
       r.status === 200 && r.json.tenancy.status === 'active'
       && (r.json.tenancy.schedules || []).some((s) => s.kind === 'rent' && s.amount_pkr === 35000),

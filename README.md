@@ -61,14 +61,15 @@ OWNER                                    TENANT
 Requirements: **Node.js 24+**. No dependencies, no `npm install`.
 
 ```bash
-ADMIN_CODE=your-private-code node server.js
+ADMIN_CODE=your-private-code CNIC_ENCRYPTION_KEY=$(openssl rand -hex 32) node server.js
 ```
 
 Then open **http://127.0.0.1:3038** (port **3038**).
 
 - `ADMIN_CODE` is **required** — the server exits immediately without it. There is no default. Pick a private code and never share it, never commit it, never put it in a file in this repo.
+- `CNIC_ENCRYPTION_KEY` is **required** (64 hex chars = 32 bytes; generate with `openssl rand -hex 32`) — tenant CNICs are encrypted at rest with AES-256-GCM under this key and the server refuses to start without it (no plaintext fallback). Legacy plaintext CNIC rows are encrypted by a startup migration. **Back the key up separately from the database**: lose it and stored CNICs are unreadable by design; never commit it. Master-code guessing is throttled (10 failed attempts/IP/10 min → 429).
 - Data lives in `data/kiraya.sqlite` (created on first run) and photos in `uploads/`. Both are git-ignored and must never be pushed.
-- `node test.js` runs the full test suite (539 tests, throwaway DB on port 3098).
+- `node test.js` runs the full test suite (548 tests, throwaway DB on port 3098).
 
 ## Deploy (SnapDeploy container)
 
@@ -80,6 +81,7 @@ Environment variables:
 | `DB_FILE` | `/tmp/kiraya.sqlite` |
 | `UPLOADS_DIR` | `/tmp/kiraya-uploads` |
 | `ADMIN_CODE` | `<private value — set in the deploy dashboard, never in code>` |
+| `CNIC_ENCRYPTION_KEY` | `<64 hex chars — required, set in the deploy dashboard, backed up separately from the DB>` |
 | `SESSION_SECRET` | `<private value — optional; set it so logins survive a restart (without it the server picks a random secret each start and every session ends)>` |
 | `UPLOAD_LIMIT_PER_HOUR` | `30` (default; max photo uploads per account per hour) |
 | `PORT` | `3038` (default) |
@@ -126,6 +128,6 @@ Real WhatsApp API messages; SMS; push notifications; in-app rent payment (money 
 
 ## Tests
 
-`node test.js` — **530/530 passing** (final, Phase 6 + 2026-11-07 review). The suite covers auth + lockout, houses + codes + tenancy approval, schedules + bills + notifications, payment proofs + receipts + ledger CSV, chat + ticks (sent → delivered → read), isolation on every endpoint, CSRF, ADMIN_CODE fail-closed (spawn without the env var → exit code 1), one full end-to-end scenario (register → house → code → link → approve → bill → proof → approve → receipt → chat ticks → second-link blocked → end tenancy → history readable, new chat/payment blocked), and the review fixes: second approval for one tenant → 409, re-approve → one rent schedule and one rent bill, bill backfill from the start month (schedules added later bill only from their month, future start bills nothing), tenant history after the end, change-password killing other sessions, per-account upload limit (31st upload → 429), per-bill notification dedup, and real WCAG contrast ratios for the palette.
+`node test.js` — **548/548 passing** (final, Phase 6 + 2026-11-07 review). The suite covers auth + lockout, houses + codes + tenancy approval, schedules + bills + notifications, payment proofs + receipts + ledger CSV, chat + ticks (sent → delivered → read), isolation on every endpoint, CSRF, ADMIN_CODE fail-closed (spawn without the env var → exit code 1), one full end-to-end scenario (register → house → code → link → approve → bill → proof → approve → receipt → chat ticks → second-link blocked → end tenancy → history readable, new chat/payment blocked), and the review fixes: second approval for one tenant → 409, re-approve → one rent schedule and one rent bill, bill backfill from the start month (schedules added later bill only from their month, future start bills nothing), tenant history after the end, change-password killing other sessions, per-account upload limit (31st upload → 429), per-bill notification dedup, and real WCAG contrast ratios for the palette.
 
 The real-browser pass (owner creates a house → tenant links → schedule → bill → proof → approve → chat) still needs Hashir's PC re-test — subagents have no browser.

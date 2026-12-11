@@ -22,7 +22,7 @@ npm start
 Local run:
 
 ```bash
-ADMIN_CODE=your-private-code node server.js
+ADMIN_CODE=your-private-code CNIC_ENCRYPTION_KEY=$(openssl rand -hex 32) node server.js
 # then open http://127.0.0.1:3038 (port 3038)
 ```
 
@@ -31,6 +31,7 @@ ADMIN_CODE=your-private-code node server.js
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `ADMIN_CODE` | _(none — **required**)_ | **Fail-closed: the server exits immediately without it.** There is no default. Pick a private code; never share it, never commit it, never put it in a file in this repo. The master gate is the `X-Master-Code` header only, never a query string. |
+| `CNIC_ENCRYPTION_KEY` | _(none — **required**)_ | **Fail-closed: exits without it.** 64 hex chars (32 bytes), `openssl rand -hex 32`. CNICs are AES-256-GCM encrypted at rest under this key; legacy plaintext rows migrate on startup. Back it up separately from the DB — losing it makes stored CNICs unreadable. Never commit it. |
 | `PORT` | `3038` | Port the server listens on. Hosts that assign a port (SnapDeploy) set this themselves — do not hard-code it on the host. |
 | `NODE_VERSION` | — | `24` on SnapDeploy (see below). Only needed where the host picks the Node version from an env var. |
 | `SESSION_SECRET` | _(random per start)_ | **Recommended: set a fixed private value.** Without it the server picks a random secret on every start, so every session ends on a restart/redeploy. With it set, logins survive restarts. Never share or commit it. |
@@ -76,6 +77,7 @@ and chat photos, PNG/JPEG only).
 | `DB_FILE` | `/tmp/kiraya.sqlite` |
 | `UPLOADS_DIR` | `/tmp/kiraya-uploads` |
 | `ADMIN_CODE` | `<private value — set in the deploy dashboard, never in code>` |
+| `CNIC_ENCRYPTION_KEY` | `<64 hex chars — required; deploy dashboard only, backed up separately>` |
 | `SESSION_SECRET` | `<private value — set it so logins survive a restart>` |
 | `PORT` | assigned by the host — do not hard-code it |
 
