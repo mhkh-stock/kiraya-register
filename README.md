@@ -1,6 +1,6 @@
 # Kiraya Register — کرایہ رجسٹر
 
-**Kiraya Register is a free, open-source web app for one Pakistani house owner and his rent takers: the owner lists his houses and keeps every schedule, the tenant logs in and links to his owner with a house code, they chat like WhatsApp, bills arrive on schedule, and the tenant proves each payment with a screenshot the owner approves.**
+**Kiraya Register is a free web app for one Pakistani house owner and his rent takers: the owner lists his houses and keeps every schedule, the tenant logs in and links to his owner with a house code, they chat like WhatsApp, bills arrive on schedule, and the tenant proves each payment with a screenshot the owner approves.**
 
 ## How the flow works
 
